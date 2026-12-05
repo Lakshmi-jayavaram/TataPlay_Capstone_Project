@@ -22,19 +22,13 @@ Tata Play Subscriber Retention &amp; Support Copilot is AI-powered copilot for T
 
 ### 2. Audit of Raw Data
 
-==================================================
-SUBSCRIBERS SHAPE
-==================================================
-(2415, 17)
+SUBSCRIBERS SHAPE: (2415, 17)
 
-==================================================
-RECHARGES SHAPE
-==================================================
-(13055, 6)
+RECHARGES SHAPE: (13055, 6)
 
-==================================================
 SUBSCRIBERS DATA TYPES
-==================================================
+
+```text
 subscriber_id                  str
 city                           str
 plan_id                        str
@@ -52,22 +46,27 @@ support_calls_90d            int64
 closure_request_logged         str
 next_cycle_recharge_inr    float64
 churned                      int64
+```
+
 dtype: object
 
-==================================================
 RECHARGES DATA TYPES
-==================================================
+
+```text
 recharge_id      str
 subscriber_id    str
 recharge_date    str
 amount_inr       str
 status           str
 channel          str
+```
+
 dtype: object
 
-==================================================
+
 SUBSCRIBERS MISSING VALUES
-==================================================
+
+```text
 subscriber_id                0
 city                         0
 plan_id                      0
@@ -85,22 +84,28 @@ support_calls_90d            0
 closure_request_logged       0
 next_cycle_recharge_inr    516
 churned                      0
+```
+
 dtype: int64
 
-==================================================
 RECHARGES MISSING VALUES
-==================================================
+
+```text
 recharge_id      0
 subscriber_id    0
 recharge_date    0
 amount_inr       0
 status           0
 channel          0
+```
+
 dtype: int64
 
-==================================================
+
 SUBSCRIBERS MISSING VALUE %
-==================================================
+
+
+```text
 subscriber_id               0.00
 city                        0.00
 plan_id                     0.00
@@ -118,41 +123,44 @@ support_calls_90d           0.00
 closure_request_logged      0.00
 next_cycle_recharge_inr    21.37
 churned                     0.00
+```
+
 dtype: float64
 
-==================================================
+
 RECHARGES MISSING VALUE %
-==================================================
+
+```text
 recharge_id      0.0
 subscriber_id    0.0
 recharge_date    0.0
 amount_inr       0.0
 status           0.0
 channel          0.0
+```
+
 dtype: float64
 
-==================================================
+
 DUPLICATE ROWS
-==================================================
+
 Subscriber duplicate rows: 15
 Recharge duplicate rows: 60
 
-==================================================
 UNIQUE IDS
-==================================================
+
 Distinct subscriber_id: 2400
 Distinct recharge_id: 12995
 
-==================================================
 SUBSCRIBERS AUDIT
+
 Age outside 10-100: 6
 Distinct city spellings: 22
 Distinct auto_renew spellings: 6
 Missing next_cycle_recharge_inr: 516
 
-==================================================
 RECHARGES AUDIT
-==================================================
+
 Distinct status spellings: 6
 Non-numeric amount_inr values: 366
 Recharge rows with invalid subscriber_id: 10
@@ -169,6 +177,8 @@ Shape after removing duplicates: (2400, 17)
 
 CITY COUNTS
 city
+
+```text
 Mumbai       524
 Delhi        436
 Chennai      391
@@ -176,6 +186,8 @@ Bengaluru    386
 Hyderabad    262
 Pune         245
 Kolkata      156
+```
+
 Name: count, dtype: int64
 
 AUTO RENEW COUNTS
@@ -256,6 +268,7 @@ Clean datasets generated:
 
 Revenue, average recharge amount and subscriber counts were calculated using INNER JOIN across subscribers, recharges and plans tables.
 
+```text
       plan_name  total_revenue  avg_revenue  subscribers
 0       Premium      1471199.0       860.35          339
 1      Standard      1323622.0       492.60          559
@@ -263,21 +276,28 @@ Revenue, average recharge amount and subscriber counts were calculated using INN
 3  Premium Plus      1262398.0      1075.30          228
 4         Basic       782554.0       326.61          493
 5    Basic Lite       334329.0       224.83          298
+```
 
 PANDAS VALIDATION FOR PREMIUM PLAN
+
+```text
            total_revenue  avg_revenue  subscribers
 plan_name                                         
 Premium        1471199.0   860.350292          339
+```
 
 ------------------------------------------------------------------------------------------------------
 
 ### Q2 - Subscribers Who Never Successfully Recharged
+
+```text
   subscriber_id    city plan_id  ... closure_request_logged  next_cycle_recharge_inr  churned
 0       TP01847  Mumbai     P05  ...                     No                   910.29        0
 1       TP01369  Mumbai     P02  ...                    Yes                      NaN        1
 2       TP00878  Mumbai     P02  ...                    Yes                      NaN        1
 3       TP00430   Delhi     P03  ...                     No                   563.38        0
 4       TP00073    Pune     P05  ...                    Yes                      NaN        1
+```
 
 [5 rows x 17 columns]
 
@@ -298,15 +318,20 @@ allows missing matches to be detected using NULL values.
 ### Q3 - Ranking Within a City
 
 Implemented:
+
+```text
        city subscriber_id  total_amount  rank_value  dense_rank_value  row_number_value
 0  Bengaluru       TP00106        6876.0           1                 1                 1
 1  Bengaluru       TP00126        6876.0           1                 1                 2
 2  Bengaluru       TP00552        6876.0           1                 1                 3
 3  Bengaluru       TP01173        6876.0           1                 1                 4
 4  Bengaluru       TP01287        6876.0           1                 1                 5
+```
 
 Rank 1 Subscribers Per City
 city
+
+```text
 Bengaluru    10
 Chennai      10
 Delhi         5
@@ -314,14 +339,19 @@ Hyderabad     5
 Kolkata       2
 Mumbai        6
 Pune          4
+```
+
 dtype: int64
 
 Kolkata Top 4
+
+```text
      subscriber_id  total_amount  rank_value  dense_rank_value  row_number_value
 1425       TP00074        6876.0           1                 1                 1
 1426       TP00917        6876.0           1                 1                 2
 1427       TP00143        6582.0           3                 2                 3
 1428       TP01355        6582.0           3                 2                 4
+```
 
 Top spender per city should be identified using RANK().
 RANK() returns all subscribers tied for first place.
@@ -335,12 +365,15 @@ intended for selecting all top spenders.
 Calculated running recharge totals for subscriber TP00010 using a window function.
 
 Results:
+
+```text
   recharge_id recharge_date  amount_inr  running_total
 0     R000053    2025-10-15       498.0          498.0
 1     R000055    2025-12-15       498.0          996.0
 2     R000056    2026-01-15       498.0         1494.0
 3     R000057    2026-02-15       498.0         1992.0
 4     R000058    2026-03-13       498.0         2490.0
+```
 
 Final Running Total
 
