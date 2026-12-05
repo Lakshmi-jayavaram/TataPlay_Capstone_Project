@@ -48,8 +48,6 @@ next_cycle_recharge_inr    float64
 churned                      int64
 ```
 
-dtype: object
-
 RECHARGES DATA TYPES
 
 ```text
@@ -60,8 +58,6 @@ amount_inr       str
 status           str
 channel          str
 ```
-
-dtype: object
 
 
 SUBSCRIBERS MISSING VALUES
@@ -86,8 +82,6 @@ next_cycle_recharge_inr    516
 churned                      0
 ```
 
-dtype: int64
-
 RECHARGES MISSING VALUES
 
 ```text
@@ -99,11 +93,8 @@ status           0
 channel          0
 ```
 
-dtype: int64
-
 
 SUBSCRIBERS MISSING VALUE %
-
 
 ```text
 subscriber_id               0.00
@@ -125,9 +116,6 @@ next_cycle_recharge_inr    21.37
 churned                     0.00
 ```
 
-dtype: float64
-
-
 RECHARGES MISSING VALUE %
 
 ```text
@@ -139,9 +127,7 @@ status           0.0
 channel          0.0
 ```
 
-dtype: float64
-
-
+```text
 DUPLICATE ROWS
 
 Subscriber duplicate rows: 15
@@ -164,6 +150,7 @@ RECHARGES AUDIT
 Distinct status spellings: 6
 Non-numeric amount_inr values: 366
 Recharge rows with invalid subscriber_id: 10
+```
 
 Shape, data types, missing value counts and missing value percentages were reported for all columns in both datasets.
 
@@ -172,13 +159,12 @@ Shape, data types, missing value counts and missing value percentages were repor
 ### 3. Cleaning Subscribers Data
 Result:
 
+```text
 Original Shape: (2415, 17)
 Shape after removing duplicates: (2400, 17)
 
 CITY COUNTS
 city
-
-```text
 Mumbai       524
 Delhi        436
 Chennai      391
@@ -186,9 +172,6 @@ Bengaluru    386
 Hyderabad    262
 Pune         245
 Kolkata      156
-```
-
-Name: count, dtype: int64
 
 AUTO RENEW COUNTS
 auto_renew
@@ -209,6 +192,7 @@ Name: count, dtype: int64
 Churn Percentage: 21.42 %
 
 Cleaned subscribers file saved.
+```
 
 No missing values were filled during Part A. Missing value treatment is intentionally deferred to Part B to avoid data leakage.
 
@@ -217,6 +201,7 @@ No missing values were filled during Part A. Missing value treatment is intentio
 ### 4. Cleaning Recharges Data
 Result:
 
+```text
 Original recharge rows: 13055
 Duplicate rows removed: 60
 Rows removed due to invalid subscriber_id: 10
@@ -239,6 +224,7 @@ Total successful recharge amount:
 - INR 6,457,573
 
 Files saved successfully.
+```
 
 ------------------------------------------------------------------------------------------------------
 
@@ -297,15 +283,14 @@ Premium        1471199.0   860.350292          339
 2       TP00878  Mumbai     P02  ...                    Yes                      NaN        1
 3       TP00430   Delhi     P03  ...                     No                   563.38        0
 4       TP00073    Pune     P05  ...                    Yes                      NaN        1
-```
 
-[5 rows x 17 columns]
 
 Total Subscribers:
 76
 
 Tenure = 0
 68
+```
 
 INNER JOIN returns only rows that have matching
 successful recharges. Subscribers with no successful
@@ -329,9 +314,9 @@ Implemented:
 ```
 
 Rank 1 Subscribers Per City
-city
 
 ```text
+city
 Bengaluru    10
 Chennai      10
 Delhi         5
@@ -340,8 +325,6 @@ Kolkata       2
 Mumbai        6
 Pune          4
 ```
-
-dtype: int64
 
 Kolkata Top 4
 
@@ -381,3 +364,16 @@ Final Running Total
 2490.0
 
 ------------------------------------------------------------------------------------------------------
+## Part B - Predictive Modeling & Retention Copilot
+------------------------------------------------------------------------------------------------------
+### 1. Problem Framing
+
+| Framing Question | Answer |
+| :--- | :--- |
+| **What decision does the prediction drive?** | Identifies subscribers at high risk of churning so the retention and support team can prioritize proactive outreach and targeted retention offers before renewal or disconnection. |
+| **Who acts and what do they do differently?** | Customer retention specialists and support agents act on high-risk subscriber alerts by offering tailored retention deals, resolving service/billing friction, or following up on closure requests, whereas low-risk subscribers continue with standard service without promotional discounts. |
+| **Exact target column** | `churned` |
+| **Is the target a number, a category, or absent?** | Category (binary classification target: `1` = churned, `0` = retained / did not churn; present in the dataset). |
+| **What does a wrong prediction cost?** | **False Negative** (missing a subscriber who then leaves): **INR 1,200** per subscriber in lost revenue.<br>**False Positive** (offering a retention deal to a subscriber who would have stayed): **INR 300** per subscriber in unnecessary offer cost. |
+
+**Class Balance:** Out of **2,400** cleaned subscribers, **514** churned (`churned = 1`, **21.42%**) and **1,886** were retained (`churned = 0`, **78.58%**).
