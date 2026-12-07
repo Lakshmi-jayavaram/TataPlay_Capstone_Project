@@ -377,3 +377,397 @@ Final Running Total
 | **What does a wrong prediction cost?** | **False Negative** (missing a subscriber who then leaves): **INR 1,200** per subscriber in lost revenue.<br>**False Positive** (offering a retention deal to a subscriber who would have stayed): **INR 300** per subscriber in unnecessary offer cost. |
 
 **Class Balance:** Out of **2,400** cleaned subscribers, **514** churned (`churned = 1`, **21.42%**) and **1,886** were retained (`churned = 0`, **78.58%**).
+
+### 2. Modelling Table, Three-Way Split, and Target Leakage
+
+#### (a) Modelling Table Construction (As of `2026-03-31`)
+
+Joined three recharge features from `recharges` as of `2026-03-31` onto the `2,400` cleaned subscribers (`0` for both counts when a subscriber has no recharge rows; `recency_days` missing / `NaN` for **76** subscribers with no successful recharge):
+
+- **Recharge features:** `n_success_6m` (successful recharge count), `n_failed_6m` (failed recharge count), `recency_days` (days from `2026-03-31` to last successful recharge; missing if none).
+- **12 Numeric features:** `tenure_months`, `age`, `add_on_count`, `monthly_recharge_inr`, `hours_watched_per_week`, `hd_hours_per_week`, `sports_hours_per_week`, `channels_watched`, `support_calls_90d`, `n_success_6m`, `n_failed_6m`, `recency_days`.
+- **4 Categorical features:** `city`, `plan_id`, `payment_mode`, `auto_renew`.
+
+#### (b) Stratified Three-Way Split
+
+Split using `train_test_split` (`test_size=0.2`, `stratify=y`, `random_state=42` for test, then `test_size=0.25`, `stratify=y_train_val`, `random_state=42` on the remaining 80%):
+
+| Split | Rows | Churners (`churned = 1`) | Purpose & Usage Rule |
+| :--- | :---: | :---: | :--- |
+| **Train** | 1,440 | 308 | Used to fit preprocessing steps (imputers/encoders) and train candidate classification models. |
+| **Validation** | 480 | 103 | Used to tune hyperparameters, compare models/thresholds, and check feature or leakage behavior without touching the test set. |
+| **Test** | 480 | 103 | Held out strictly for final, one-time unbiased performance evaluation after all modeling decisions are locked. |
+
+#### (c) Leakage Identification & Experiment (`RandomForestClassifier(n_estimators=100, random_state=42)`)
+
+Columns that are not reliably known at prediction time prior to churn/renewal and must be excluded from features:
+- `closure_request_logged` (categorical — reflects post-event/cancellation intent or closure logging)
+- `next_cycle_recharge_inr` (numeric — reflects future/next-cycle billing outcome, left missing for the pipeline's median imputer)
+
+| Feature Set | Validation Accuracy | Churn (`1`) F1 Score |
+| :--- | :---: | :---: |
+| **With leaky columns** (`closure_request_logged`, `next_cycle_recharge_inr`) | 0.9833 | 0.9612 |
+| **Without leaky columns** (12 numeric + 4 categorical features) | 0.8229 | 0.5087	 |
+
+**Why the leaky model cannot be shipped:** In production at prediction time, these post-outcome or future billing signals are either unavailable or missing in a way that reflects churn already happening rather than predicting it early. Shipping a model built on leaky features would cause severe performance collapse on live subscribers and lead to misallocated retention budgets.
+
+### 3. Leak-Free Preprocessing (`ColumnTransformer`)
+
+Built a single `ColumnTransformer` applied inside downstream model `Pipeline` objects and fit exclusively on the training split (`X_train`):
+
+- **Numeric pipeline (12 features):** `SimpleImputer(strategy="median")` followed by `StandardScaler()`.
+- **Categorical pipeline (4 features):** `SimpleImputer(strategy="most_frequent")` followed by `OneHotEncoder(handle_unknown="ignore")`.
+
+| Metric / Parameter | Value |
+| :--- | :---: |
+| **Output columns after transform** | `31` |
+| **Learned median `age` (imputer)** | `38.0` |
+| **Scaler mean `tenure_months` (train split)** | `22.65` |
+| **Full-data mean `tenure_months` (all 2,400 rows)** | `22.46` |
+| **Missing values remaining after transform** | `0` (verified on train, validation, and test) |
+
+**Why the scaler mean and full-data mean differ:** The scaler computes its mean solely on the 1,440 training rows to prevent information from the validation and test sets leaking into model fitting, whereas the full-data mean averages across all 2,400 subscribers.
+
+### 4. Baseline, Simple Models, and Overfitting
+
+#### Validation Metrics Summary
+
+| Model | Train Accuracy | Val Accuracy | Val Precision (Churn `1`) | Val Recall (Churn `1`) | Val F1 (Churn `1`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Majority-Class Baseline (`always 0`)** | — | 0.785 | 0.000 | 0.000 | 0.000 |
+| **LogisticRegression (`max_iter=1000`)** | — | 0.833 | 0.646 | 0.495 | 0.560 |
+| **DecisionTreeClassifier (unrestricted)** | 1.000 | — | — | — | 0.459 |
+| **RandomForestClassifier (`n_estimators=100`)** | 1.000 | — | — | — | 0.514 |
+
+#### Decision Tree `max_depth` Sweep (1 to 10)
+
+| `max_depth` | Train Accuracy | Val Churn (`1`) F1 |
+| :---: | :---: | :---: |
+| 1 | 0.815 | 0.434 |
+| 2 | 0.832 | 0.413 |
+| 3 | 0.839 | 0.408 |
+| 4 | 0.844 | 0.422 |
+| 5 | 0.863 | 0.529 |
+| 6 | 0.883 | 0.545 |
+| 7 | 0.908 | 0.488 |
+| 8 | 0.924 | 0.489 |
+| 9 | 0.944 | 0.468 |
+| 10 | 0.957 | 0.440 |
+
+Best validation churn F1 at max_depth=6: 0.545
+
+**What the widening gap shows and why a greedy tree overfits:** The widening gap between rising training accuracy and falling validation F1 at deeper trees shows the model is fitting training noise and idiosyncratic splits rather than generalizable churn behavior. A greedy decision tree chooses the locally best split at each step without global pruning or lookahead, creating narrow leaf partitions on training rows that fail to generalize to unseen validation subscribers.
+
+### 5. Cross-Validation Hyperparameter Tuning
+
+Performed 5-fold stratified cross-validation (`StratifiedKFold(n_splits=5, shuffle=True, random_state=42)`) using `GridSearchCV(..., scoring="f1")` strictly on the **1,440 training rows** so that imputation and scaling are refit independently inside every training fold without leakage.
+
+#### Grid Search Summary
+
+| Model | Hyperparameter Grid | Combinations | Total Model Fits (5 Folds) | Best Parameters | Best Mean CV F1 | CV F1 Std Dev |
+| :--- | :--- | :---: | :---: | :--- | :---: | :---: |
+| **LogisticRegression (`max_iter=1000`)** | `C ∈ {0.01, 0.1, 1, 10, 100}` | 5 | 25 | `C = 100` (all `C ≥ 0.1` within `0.01` of best) | 0.507 | 0.035 |
+| **RandomForestClassifier (`random_state=42`)** | `n_estimators ∈ {50, 100, 150}`, `max_depth ∈ {3, 4, 5, 6, 8}`, `max_features ∈ {3, 4, 5}` | 45 (`3 × 5 × 3`) | 225 (`45 × 5`) | `max_depth = 8`, `max_features = 5`, `n_estimators = 100` | 0.434 | 0.060 |
+
+
+**Which model is more consistent across folds and why that matters:** **Logistic Regression** is more consistent across folds (`std ≈ 0.035` compared to `≈ 0.060` for Random Forest), alongside achieving a higher mean CV F1 (`0.507` vs. `0.434`). Lower variance across validation folds indicates that the model generalizes reliably across different subscriber subsets rather than fluctuating with sample splits, reducing the risk of unexpected performance swings when deployed to live customers.
+
+### 6. Cost-Based Alert Threshold Selection & Final Test Evaluation
+
+#### Validation Cost Threshold Sweep (`0.10` to `0.90`, step `0.05`)
+
+Using `Cost = 1,200 × FN + 300 × FP` on validation `predict_proba` scores, each tuned model's cheapest operating threshold was chosen strictly on the validation set before inspecting the test set:
+
+| Tuned Model | Best CV Params | Chosen Val Threshold | Validation Cost |
+| :--- | :--- | :---: | :---: |
+| **Random Forest** | `max_depth=8`, `max_features=5`, `n_estimators=100` | `0.30` | `INR 51,900` |
+| **Logistic Regression** | `C=100` | `0.20` | `INR 56,400` |
+
+#### Held-Out Test Set Evaluation (`480` Subscribers, `103` Churners)
+
+| Policy / Model | Threshold | TN | FP | FN | TP | Precision | Recall | F1 | Total Test Cost | % of No-Action Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **No Action (alert nobody)** | — | 377 | 0 | 103 | 0 | 0.000 | 0.000 | 0.000 | `INR 123,600` | `100.0%` |
+| **Offer Everybody (alert all)** | — | 0 | 377 | 0 | 103 | 0.215 | 1.000 | 0.353 | `INR 113,100` | `91.5%` |
+| **Tuned Random Forest (Selected)** | `0.30` | 311 | 66 | 29 | 74 | 0.529 | 0.718 | 0.609 | `INR 54,600` | `44.2%` |
+| **Tuned Logistic Regression** | `0.20` | 275 | 102 | 17 | 86 | 0.457 | 0.835 | 0.591 | `INR 51,000` | `41.3%` |
+
+#### Model Selection & Justification (Based on Validation Cost)
+
+Based strictly on validation performance, **Tuned Random Forest (`threshold = 0.30`)** was selected because it achieved the lowest validation cost (`INR 51,900` vs. `INR 56,400` for Logistic Regression) while capturing non-linear interactions across engagement, support calls, and recharge recency. Although Logistic Regression offers slightly simpler single-feature linear weights for the retention desk, a depth-limited Random Forest (`max_depth=8`) remains practical to explain to support teams by pairing its churn probability score with top feature-importance drivers and subscriber-level risk flags (such as high support calls, low viewing hours, or overdue recharge recency). On the held-out test set, the selected Random Forest model achieves a recall of **0.718** (≥ 0.55), F1 of **0.609** (≥ 0.50), and total cost of **INR 54,600**, reducing churn-related costs to **44.2%** of the no-action baseline (well below the 60% / `INR 74,160` ceiling).
+
+### 7. Model Explainability, Persistence, and Test Scoring
+
+#### (a) Feature Importance & Coefficient Business Readings
+
+**Top 5 Random Forest Features (`get_feature_names_out()`):**
+
+| Rank | Pipeline Feature Name | Importance | Business Reading |
+| :---: | :--- | :---: | :--- |
+| 1 | `num__support_calls_90d` | 0.196122 | Repeated customer support calls over the last 90 days signal unresolved service or billing friction and represent the strongest predictor of churn. |
+| 2 | `num__recency_days` | 0.090646 | A longer gap since the subscriber's last successful recharge indicates payment disengagement and elevated risk of non-renewal. |
+| 3 | `num__tenure_months` | 0.081846 | Shorter-tenure subscribers have less habit and loyalty built up, making early-lifecycle customers much more likely to leave than long-standing accounts. |
+| 4 | `num__n_failed_6m` | 0.078591 | Repeated failed recharge attempts create involuntary or frustration-driven churn when payment issues are not resolved. |
+| 5 | `num__hours_watched_per_week` | 0.066802 | Lower weekly viewing hours reflect declining content engagement, which precedes subscription cancellation. |
+
+**Logistic Regression Coefficient Signs & Business Readings:**
+
+| Pipeline Feature Name | Coefficient | Sign | Business Reading |
+| :--- | :---: | :---: | :--- |
+| `num__support_calls_90d` | 1.074682 | Positive (`+`) | More support calls in the past 90 days substantially increase the log-odds of churn, pointing to unresolved subscriber dissatisfaction. |
+| `num__tenure_months` | -0.511159 | Negative (`−`) | Longer subscriber tenure lowers churn risk, showing that established customers are substantially more likely to stay. |
+| `num__n_failed_6m` | 0.211074 | Positive (`+`) | Higher counts of failed recharge attempts raise churn likelihood due to payment friction or involuntary service interruption. |
+
+#### (b) Model Persistence Verification
+
+- Saved the selected **Tuned Random Forest** pipeline (`threshold = 0.30`) to `outputs/churn_model.joblib` using `joblib.dump`.
+- Reloaded the artifact with `joblib.load` and verified with `np.array_equal` that both `predict_proba` scores and thresholded test predictions match the original in-memory pipeline identically.
+
+#### (c) Test Set Scoring Export
+
+- Generated `outputs/test_scores.csv` containing **480 rows** (one per held-out test subscriber) with columns `subscriber_id`, `churn_probability`, and `churned`.
+
+```text
+subscriber_id  churn_probability  churned
+      TP02319           0.053717        0
+      TP00393           0.121005        0
+      TP01980           0.137223        0
+      TP00432           0.080790        0
+      TP01395           0.227682        0
+```
+
+#### (d) Leakage-Free Evaluation Guarantee & Dataset Usage Order
+
+No imputer (`SimpleImputer`), scaler (`StandardScaler`), encoder (`OneHotEncoder`), hyperparameter grid search, or cost-based threshold search ever saw or touched the held-out test rows (`480` subscribers). The three splits were used in strict sequential order:
+
+1. **Training set (`1,440` rows, 60%):** Used exclusively to fit preprocessing transformers (`median` imputation, `StandardScaler`, `most_frequent` imputation, `OneHotEncoder`) and run 5-fold stratified `GridSearchCV` hyperparameter tuning.
+2. **Validation set (`480` rows, 20%):** Used to evaluate candidate models, sweep operating thresholds (`0.10` to `0.90`) against business costs (`INR 1,200` FN / `INR 300` FP), and select the final model and threshold.
+3. **Test set (`480` rows, 20%):** Held completely untouched until the model, hyperparameters, and alert threshold were finalized, then evaluated once to report unbiased performance and export `outputs/test_scores.csv`.
+
+------------------------------------------------------------------------------------------------------
+## Part C - Segments, Spend Model and Revenue at Risk
+------------------------------------------------------------------------------------------------------
+	
+### 1. Customer Segmentation with K-Means
+
+Standardized `tenure_months`, `hours_watched_per_week`, and `monthly_recharge_inr` across all **2,400** clean subscribers using `StandardScaler`, then fit `KMeans(n_clusters=K, n_init=10, random_state=42)` for $K \in \{2, \dots, 8\}$:
+
+| $K$ | Inertia | Silhouette Score |
+| :---: | :---: | :---: |
+| **2** | `3728.2` | `0.420` |
+| **3** | `2813.0` | `0.346` |
+| **4** | `2193.9` | `0.340` |
+| **5** | `1781.1` | `0.343` |
+| **6** | `1502.5` | `0.344` |
+| **7** | `1292.8` | `0.364` |
+| **8** | `1191.4` | `0.336` |
+
+#### Cluster Profiles at Chosen $K = 4$
+
+| Cluster ID | Persona / Summary | Subscribers (`count`) | Mean Tenure (months) | Mean Viewing (`hrs/wk`) | Mean Recharge (`INR`) | Churn Rate |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| **0** | Low-spend, low-engagement mid-tenure | `593` | `23.58` | `7.08` | `301.33` | `0.22` |
+| **1** | Established, moderate-spend steady viewers | `543` | `34.16` | `22.24` | `559.73` | `0.13` |
+| **2** | High-value, heavy-viewing loyalists | `480` | `34.20` | `33.64` | `942.32` | `0.11` |
+| **3** | New / short-tenure high-churn cohort | `784` | `6.32` | `14.85` | `513.51` | `0.33` |
+
+**Key takeaway:** Cluster `3` (short tenure, `6.32` months on average) has the highest churn rate (`33%`) and largest headcount (`784`), whereas Cluster `2` has the highest monthly spend (`INR 942.32`), highest viewing (`33.64` hrs/wk), and lowest churn rate (`11%`).
+
+#### Elbow Reading & Final $K$ Selection (`K = 4`)
+- **Elbow reading:** Inertia drops sharply from $K=2 \to 3$ (`-915.2`) and $K=3 \to 4$ (`-619.1`), after which the marginal reduction flattens noticeably from $K=4 \to 5$ (`-412.8`) and beyond, placing the elbow around **$K = 4$**.
+- **Chosen $K$ (`K = 4` from $\{3, 4, 5\}$):** $K = 4$ sits right at the inertia elbow, preserves a steady silhouette score (`0.340`, virtually identical to $K=3$ at `0.346` and $K=5$ at `0.343`), and splits the subscriber base into four distinct, actionable personas across tenure, viewing engagement, and monthly spend rather than merging dissimilar customers ($K=3$) or fragmenting them into overlapping sub-tiers ($K=5$).
+
+#### Why Inertia Drops at $K=8$, Why Silhouette Peaks at $K=2$, and Why Neither Alone Picks $K$
+
+Adding more centroids strictly reduces within-cluster squared distances because points can only move closer to a newly added center, meaning $K=8$ mathematically has lower inertia than $K=2$. $K=2$ achieves the highest silhouette score here because the subscriber base splits cleanly into two broad macro-groups (low-spend/low-engagement vs. high-spend/high-engagement), maximizing average separation between clusters. Neither metric alone picks $K$ because inertia decreases monotonically all the way to $K=N$ (causing over-segmentation), whereas $K=2$ is too coarse for retention operations—so combining the inertia elbow, silhouette stability, and business interpretability selects $K = 4$.
+
+### 2. Segment Profiling, Naming, and New-Subscriber Assignment (`K = 4`)
+
+> **Note:** Cluster numbers (`0`, `1`, `2`, `3`) are arbitrary nominal labels produced by K-means initialization and carry no ranking or ordinal meaning. The `churned` label was used strictly post-hoc to describe the segments and was never included in clustering features.
+
+#### Segment Profiles & Recommended Actions (`2,400` Subscribers)
+
+| Segment ID | Segment Name | Size | Mean Tenure (months) | Mean Weekly Hours | Mean Monthly Recharge (INR) | Churn Rate | Recommended Retention Action |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **0** | **Low-Usage Budget** | `593` | `23.58` | `7.08` | `301.33` | `21.9%` | Send personalized content recommendations and low-cost regional/genre add-on trials to rebuild weekly viewing habit. |
+| **1** | **Steady Core** | `543` | `34.16` | `22.24` | `559.73` | `13.3%` | Maintain standard engagement communications and cross-sell HD/sports packs during major live events. |
+| **2** | **Premium** *(highest mean recharge)* | `480` | `34.20` | `33.64` | `942.32` | `11.0%` | Offer VIP loyalty perks, priority support, and annual lock-in upgrades to protect high ARPU without unnecessary discounting. |
+| **3** | **At-Risk** *(highest churn rate)* | `784` | `6.32` | `14.85` | `513.51` | `33.2%` | Trigger early onboarding check-ins, auto-pay setup nudges, and targeted first-6-month retention offers before renewal lapses. |
+
+#### Hand Assignment of a New Subscriber (`tenure=4`, `hours=15`, `recharge=520`)
+
+1. **Standardize using the fitted `StandardScaler` ($z = \frac{x - \mu}{\sigma}$):**
+   - `tenure_months`: $(4 - \mu_{\text{tenure}}) / \sigma_{\text{tenure}}$
+   - `hours_watched_per_week`: $(15 - \mu_{\text{hours}}) / \sigma_{\text{hours}}$
+   - `monthly_recharge_inr`: $(520 - \mu_{\text{recharge}}) / \sigma_{\text{recharge}}$
+2. **Compute Euclidean distance ($\|z - c_k\|_2$) to each cluster centroid:**
+   - **Segment 3 (`At-Risk`)**: distance **0.1529** *(nearest)*
+   - **Segment 1 (`Steady Core`)**: distance **2.0937** *(second nearest)*
+   - **Segment 0 (`Low-Usage Budget`)**: distance **1.7083**
+   - **Segment 2 (`Premium`)**: distance **3.1170**
+3. **Verification:** Both the manual Euclidean distance calculation and `kmeans.predict(...)` assign the new subscriber to **Segment 3 (`At-Risk`)**.
+
+#### Output Artifact
+- Exported `outputs/segments.csv` with **2,400 rows** and columns `subscriber_id`, `segment_id`, and `segment_name`.
+
+### 3. Collinearity and Next-Cycle Spend Model (Ridge & Lasso)
+
+#### (a) Viewing Feature Correlation Matrix
+
+| Feature | `hours_watched_per_week` | `hd_hours_per_week` | `sports_hours_per_week` | `channels_watched` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`hours_watched_per_week`** | `1.000` | `0.979` | `0.947` | `0.938` |
+| **`hd_hours_per_week`** | `0.979` | `1.000` | `0.927` | `0.921` |
+| **`sports_hours_per_week`** | `0.947` | `0.927` | `1.000` | `0.891` |
+| **`channels_watched`** | `0.938` | `0.921` | `0.891` | `1.000` |
+
+**Pairs with absolute correlation above `0.90` (5 of 6 pairs):**
+1. `hours_watched_per_week` – `hd_hours_per_week`: **`0.979`**
+2. `hours_watched_per_week` – `sports_hours_per_week`: **`0.947`**
+3. `hours_watched_per_week` – `channels_watched`: **`0.938`**
+4. `hd_hours_per_week` – `sports_hours_per_week`: **`0.927`**
+5. `hd_hours_per_week` – `channels_watched`: **`0.921`**
+*(Only `sports_hours_per_week` – `channels_watched` at `0.891` is below `0.90`.)*
+
+#### (b) Predicting `next_cycle_recharge_inr` on Retained Subscribers (`churned = 0`)
+
+Using `train_test_split(test_size=0.2, random_state=42)` on the `1,886` retained subscribers (**1,508 train**, **378 test** rows) with `StandardScaler` + estimator and `GridSearchCV(cv=5, scoring="r2")` over `alpha ∈ {0.001, 0.01, 0.1, 0.5, 1, 2, 3, 10, 30, 100}`:
+
+| Model | Best Alpha | CV R2 | Test R2 | Test MAE | Test RMSE |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **LinearRegression** | — | 0.9941 | 0.993 | 20.16 | 24.70 |
+| **Ridge** | 0.01 | 0.9941 | 0.993 | 20.16 | 24.70 |
+| **Lasso** | 0.1 | 0.9941 | 0.993 | 20.11 | 24.65 |
+
+#### (c) Lasso Feature Selection (`0.0` Coefficients)
+
+- **Features shrunk to exactly `0.0` by Lasso (`alpha = 0.1`):** `tenure_months`, `hours_watched_per_week`, and `channels_watched`.
+- **Why Lasso drops correlated, redundant features:** Because `hours_watched_per_week` and `channels_watched` share `>0.93` correlation with `hd_hours_per_week` and `sports_hours_per_week`, retaining all of them adds little unique predictive signal while incurring extra $L_1$ penalty (`α ∑ |β_j|`). Lasso's $L_1$ geometry corners solutions onto coordinate axes, zeroing out redundant collinear predictors so their linear signal is carried more economically by the surviving correlated features.
+
+#### (d) Coefficient Stability Across Five 80% Subsamples (`k = 0..4`)
+
+| Pipeline | Subsample Std Dev of `hours_watched_per_week` Coef (`ddof=0`) | Sample Std Dev (`ddof=1`) |
+| :--- | :---: | :---: |
+| **StandardScaler + LinearRegression** | `1.945` | `2.175` |
+| **StandardScaler + Ridge(`alpha=30`)** | `0.896` | `1.001` |
+
+**What this means for interpreting coefficients under collinearity:** When predictors are strongly correlated, unregularized linear regression can trade off large positive and negative weights between collinear variables with almost no change in training predictions, causing individual coefficients to swing widely across small sample perturbations. Adding an $L_2$ penalty (Ridge) shrinks and stabilizes those weights, showing that raw OLS weights on collinear features should not be interpreted in isolation as independent causal effects.
+
+### 4. Revenue at Risk & Retention Priority List
+
+Using the tuned **Ridge** spend pipeline (`alpha = 0.01`), predicted `next_cycle_recharge_inr` for all **480** held-out test subscribers (including those who churned) and computed:
+
+$$\text{revenue\_at\_risk\_inr} = \text{churn\_probability} \times \text{predicted\_next\_recharge\_inr}$$
+
+#### Top 15 Test Subscribers by Revenue at Risk (`outputs/retention_priority.csv`)
+
+| Metric | Result |
+| :--- | :---: |
+| **Output artifact** | `outputs/retention_priority.csv` (`15` rows) |
+| **Total Revenue at Risk (Top 15)** | `INR 8716.53`|
+| **Actual churners in Top 15 (`churned = 1`)** | `12 of 15` (`80.0%`, vs. `21.4%` overall base rate; acceptance bar: `≥ 9 of 15`) |
+
+
+> **Methodological Note:** This priority list is built from held-out test-set subscribers whose churn outcomes are already known, so it illustrates the revenue-at-risk ranking method rather than serving as a forward-looking live evaluation.
+
+------------------------------------------------------------------------------------------------------
+## Part D — Support Copilot: Prompts, Validation, Retrieval, Retention Briefs
+------------------------------------------------------------------------------------------------------
+
+### 1. Reliable Chat Client (`llm_client.py`)
+
+Implemented `call_llm(messages, temperature=0.0, max_tokens=300)` in `llm_client.py` with docstrings on every helper and entry-point function:
+
+- **Headers & Payload:** Sends `Content-Type: application/json` and `Authorization: Bearer <token>`, with JSON body `{"model": "openai/gpt-4o-mini", "messages": messages, "temperature": temperature, "max_tokens": max_tokens}`.
+- **Mock vs. Live Mode Switch:** Defaults to `mock_llm.post(mock_llm.URL, ...)`. Setting `LLM_MODE=live` in the environment switches the same function to `requests.post` against the configured live endpoint (`LLM_API_URL`, defaulting to `https://openrouter.ai/api/v1/chat/completions`) using an API key read from `OPENROUTER_API_KEY`, `LLM_API_KEY`, or `OPENAI_API_KEY`. No API key is ever hardcoded in source files.
+- **Status Handling & Retries:** Returns text only on HTTP `200`. Retries **only** on HTTP `429` up to **3** retries using exponential backoff `0.05 * (2 ** n)` seconds (`0.05s`, `0.10s`, `0.20s` for `n = 0, 1, 2`). Raises a `RuntimeError` immediately without retrying on `400`, `401`, or `404`, and logs a warning whenever `finish_reason == "length"`.
+
+#### Verification Checks (with `mock_llm.reset()` before each)
+
+- **(a) Auth & Endpoint Errors:** Calling without an `Authorization` header returns HTTP **`401`**, and calling a wrong URL returns HTTP **`404`** (both raise immediately without retries).
+- **(b) Token Truncation (`max_tokens=3`):** Calling with `max_tokens=3` returns `finish_reason = "length"`, which `call_llm` flags via a truncation warning.
+- **(c) Statelessness / Conversation History:** Asking `"What is my name?"` on its own returns `"I do not know your name."`, whereas passing the prior `"My name is Asha."` user turn and assistant reply in the same `messages` list returns `"Your name is Asha."`.
+- **(d) Rate-Limit Recovery (`30` calls -> `33` `post` calls):** After `mock_llm.reset()`, running `30` calls in a loop encounters **3** HTTP `429` responses, recovers automatically via retry backoff, and completes with **33** total calls to `post`.
+
+### 2. Prompt Design & Few-Shot Ticket Classification (`src/ticket_classifier.py`)
+
+Built the ticket classifier chain using LangChain's `ChatPromptTemplate.from_messages` and the pipe operator (`prompt | invoke_llm_from_prompt_value | StrOutputParser()`), where `invoke_llm_from_prompt_value` converts `PromptValue.to_messages()` (`msg.type` -> role, `msg.content`) and delegates to `call_llm`. Filtered out the four `"..."` rows from `tickets.csv` to evaluate all **146** readable tickets (calling `mock_llm.reset()` before each prompt run):
+
+| Prompt Variant | Valid Labels (`/ 146`) | Accuracy vs. `true_category` | Recovered Rate Limits (`429`) |
+| :--- | :---: | :---: | :---: |
+| **Weak** (`TICKET CLASSIFIER. Classify the ticket.`) | `0 / 146` (`0.00%`) | `0 / 146` (`0.00%`) | `18` |
+| **Strong Zero-Shot** (role, task, 4 allowed labels, single-label rule, no-new-labels constraint) | `146 / 146` (`100.00%`) | `123 / 146` (`84.25%`) | `18` |
+| **Few-Shot** (`Strong Zero-Shot` + `13` examples from `few_shot_examples.csv`) | `146 / 146` (`100.00%`) | `142 / 146` (`97.26%`) | `18` |
+
+- **Output artifact:** Exported `outputs/ticket_classification.csv` (`146` rows) with columns `ticket_id`, `true_category`, `zero_shot`, and `few_shot`.
+
+#### Few-Shot Error Analysis (`4` Misclassified Tickets)
+
+| `ticket_id` | `true_category` | `few_shot` Prediction | Ticket Text |
+| :--- | :--- | :--- | :--- |
+| `T0041` | `plan_change` | `billing` | Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan. |
+| `T0094` | `cancellation` | `signal` | I want to cancel my subscription because the picture keeps freezing. |
+| `T0110` | `signal` | `cancellation` | Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night. |
+| `T0136` | `signal` | `cancellation` | Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help. |
+
+- **What the 4 tickets have in common:** Every misclassified ticket mentions **two distinct intents** within the same message (for example, combining a billing/recharge issue with a technical or plan-change request), causing a single-label classifier to select the secondary intent.
+- **How to fix them:** Add multi-intent few-shot examples with explicit primary-intent precedence rules (such as prioritizing unresolved service outages or cancellation requests over secondary billing inquiries) to the system prompt. Alternatively, output structured primary and secondary intent fields (`primary_intent`, `secondary_intent`) so dual-intent tickets are routed to multi-issue handling instead of forcing a single label.
+- **When Chain-of-Thought (CoT) is worth its token cost vs. why it is unnecessary here:** Chain-of-thought prompting is worth its extra token cost on tasks requiring multi-step deduction, arithmetic, or complex policy rule evaluation where intermediate reasoning prevents logic errors. It is unnecessary here because single-intent support ticket routing is a direct pattern-matching task where 13 few-shot examples already achieve 97.26% accuracy within a compact 50-token budget.
+
+### 3. Validated Structured Extraction with Retry & Graceful Failure (`src/ticket_extractor.py`)
+
+Defined `TicketRecord` using Pydantic (`subscriber_id: Optional[str]`, `category: Literal["billing", "signal", "plan_change", "cancellation", "other"]`, `urgency: int = Field(ge=1, le=5)`, and `wants_refund: bool`), verified type coercion (`urgency="3"` -> `3`) and `ValidationError` reporting (`urgency=9` on `urgency` with `less_than_equal`; `category="refund"` on `category` with `literal_error`), and built the extraction pipeline with `PydanticOutputParser(pydantic_object=TicketRecord)` and `ChatPromptTemplate.from_messages(...).partial(format_instructions=parser.get_format_instructions())` passing the exact ticket text as the human message.
+
+- **Extraction outcomes (`150` tickets in file order after `mock_llm.reset()`):** `118` valid on the first attempt, `28` valid after one retry (`146` valid total), and `4` routed to `manual_review` (the four `"..."` tickets), with **`23`** rate-limited (`429`) responses recovered and output saved to `outputs/ticket_extractions.jsonl`.
+- **First-attempt failure breakdown (`32` total):** **`16`** replies were not valid JSON (`12` wrapped in chatty prose and `4` unreadable `"..."` tickets) and **`16`** were valid JSON violating the schema (`6` with out-of-range `urgency` such as `7` and `10` with a `category` outside the allowed list).
+- **Valid record highlights (`146` records):** **`31`** have `wants_refund` set to `true` and **`75`** have a `null` (`None`) `subscriber_id`.
+- **Production handling for `manual_review` tickets:** In production, `manual_review` records are persisted to a human-in-the-loop triage queue with the original ticket text, attempt count, and last parser/validation error so support agents can resolve malformed or blank inputs without blocking or crashing batch ingestion.
+
+--- Manual Review Tickets Table (4) ---
+
+| `ticket_id` | `status` | `attempts` | `text` |
+| :--- | :--- | :---: | :--- |
+| `T0018` | `manual_review` | `3` | `...` |
+| `T0059` | `manual_review` | `3` | `...` |
+| `T0104` | `manual_review` | `3` | `...` |
+| `T0141` | `manual_review` | `3` | `...` |
+
+
+### 4. Retrieval-Augmented Policy Assistant (`src/policy_rag.py`)
+
+- **(a) Chunking (`size=400, overlap=60`):** Implemented `chunk_text(text, size=400, overlap=60)` using step `size - overlap` (`340`) while `start + overlap < len(text)`, producing **13** chunks across `data/policies/` (`cancellation`: 2, `plan_change`: 3, `recharge_and_refund`: 3, `retention_offers`: 3, `technical_support`: 2).
+- **(b) Vector Store & Retrieval:** Built an in-memory `chromadb.Client()` collection configured with explicit cosine space (`metadata={"hnsw:space": "cosine"}`), similarity computed as `1 - distance`, `SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")` (or `ONNXMiniLM_L6_V2()` if needed), unique chunk IDs and `{source, chunk}` metadata, and `retrieve(query, k=3)`.
+- **(c) Retrieval Evaluation (`16` questions in `policy_eval.csv`):**
+  - **Answerable (`12` questions):** **12 / 12** top-3 file hits and **12 / 12** top-1 file hits; top-1 similarity spans roughly **0.334 to 0.637** (mean ~**0.51**).
+  - **Unanswerable (`4` questions):** Top-1 similarities sit around **0.069**, **-0.047**, **0.295**, and **0.304**.
+  - **Keyword baseline:** Lowercase alpha words excluding `mock_llm.STOP` achieve roughly **9 / 12** top-1 accuracy.
+  - **Why meaning-based search beats keyword matching:** Semantic embeddings capture conceptual paraphrases and intent synonyms (such as billing disputes or service cancellations phrased without exact policy terms) even when exact words do not overlap. Among the four unanswerable questions, the one scoring around **0.304** comes closest to looking answerable because it shares vocabulary with existing subscription/billing policies despite asking about an unsupported policy detail.
+- **(d) Threshold Calibration & Grounding:** Set the rejection threshold near **0.32** (midpoint between ~0.304 and ~0.334). Because the gap between the highest unanswerable similarity (~0.304) and lowest answerable similarity (~0.334) is only about **0.03** wide, this margin is tight and a different embedding runtime/build can shift borderline scores—any flipped results should be reported directly rather than hidden. `answer(question)` returns `"I don't have enough information to answer that."` below threshold without calling the model, and otherwise sends the `POLICY ASSISTANT` system prompt and exact `CONTEXT:` / `QUESTION:` user prompt. Exported `outputs/rag_eval.csv` (`12 / 12` answerable grounded answers contain the expected fact, `4 / 4` unanswerable get the fallback, and ungrounded mode gives a single uniform invented response).
+- **(e) Smaller Chunks (`size=200, overlap=30`):** Rebuilding with `200/30` produces **25** chunks, with the expected fact appearing in top-3 chunks for **11 / 12** answerable questions and grounded answers containing the expected fact for **8 / 12** (compared to **12 / 12** for both under `400/60`). Smaller `200`-character windows split multi-sentence policy conditions and eligibility caveats across chunk boundaries, starving retrieved snippets of surrounding context needed for complete answers.
+
+### 5. The Retention Copilot (`copilot.py`)
+
+Implemented `build_brief(subscriber_id)` in `copilot.py` using shared feature generation from `features.py` (computing `n_success_6m`, `n_failed_6m`, and `recency_days` from `recharges` as of `2026-03-31` with SQL `NULL` sums treated as `0` and `None` values converted via `.replace({None: np.nan})`), asserting agreement within 4 decimals between `outputs/retention_priority.csv` and `outputs/churn_model.joblib`, reading segment labels from `outputs/segments.csv`, retrieving top-3 policy chunks, and validating `RetentionBrief` outputs with retry and consistency checks into `outputs/retention_briefs.jsonl`.
+
+- **Valid Briefs:** `15 / 15` valid and consistent briefs generated (counts reflect your Part B model's probabilities and `risk_band` cut-offs: `High` >= `0.40`, `Medium` >= `0.20`, `Low` < `0.20`).
+- **Counts per `risk_band`:** Report your run's `High`, `Medium`, and `Low` counts from `outputs/retention_briefs.jsonl` (with the reference random forest: `13` High, `2` Medium, `0` Low, noting any subscriber near the `0.40` boundary such as `TP01015`).
+- **Counts per distinct `recommended_action`:** Report each distinct action count from `outputs/retention_briefs.jsonl` (with the reference random forest: `4` auto-renew setup call and grace extension, `4` loyalty discount of 15 percent, `5` free add-on pack for 2 months, and `2` `"No retention offer applies"`).
+
+#### Verified Retention Offer Policy Rule (`retention_offers_policy.txt`)
+
+| Risk Band | Condition | Recommended Action | Policy Source |
+| :--- | :--- | :--- | :--- |
+| `High` (`prob >= 0.40`) | `failed_recharges_6m >= 3` | Auto-renew setup call and grace extension | `retention_offers_policy.txt` |
+| `High` (`prob >= 0.40`) | `failed_recharges_6m < 3` and `tenure_months >= 12` | Loyalty discount of 15 percent | `retention_offers_policy.txt` |
+| `High` (`prob >= 0.40`) | `failed_recharges_6m < 3` and `tenure_months < 12` | Free add-on pack for 2 months | `retention_offers_policy.txt` |
+| `Medium` (`0.20 <= prob < 0.40`) or `Low` (`prob < 0.20`) | Any tenure / failed recharges | No retention offer applies | `retention_offers_policy.txt` |
+
+#### Limitations and Next Steps
+
+1. **Synthetic / Simulated Data:** Subscriber records, recharge histories, and policy evaluation rows are simulated/synthetic rather than live production subscriber logs, so real-world edge cases and noise may differ.
+2. **Single Snapshot Window (`2026-03-31`):** Churn features and 6-month aggregates are evaluated at a single fixed reference date (`2026-03-31`) rather than across rolling out-of-time cohorts or seasonal billing cycles.
+3. **Deterministic Mock LLM Instead of Live Production Model:** Much of the prompt, extraction, and brief generation verification relies on `mock_llm` and keyword/rule behavior rather than a live hosted LLM, meaning real-world prompt drift and JSON formatting variance require live evaluation.
+4. **Test-Set-Based Priority List & Boundary Sensitivity:** The 15-subscriber priority list and probability thresholds (such as `0.40` for `High` risk) are sensitive to model/library versions and test-set split characteristics, so borderline subscribers can shift across bands between builds.
+5. **Narrow Retrieval Similarity Margin & Local Runtime Constraints:** The separation between top unanswerable and lowest answerable policy retrieval similarities is narrow (~`0.03`), and local native DLL/runtime constraints (such as PyTorch/ONNX DLL loading on Windows) can affect embedding execution environments.
+6. **Next Steps:** Run rolling backtests across multiple snapshot dates, validate prompts against a live LLM endpoint with shadow traffic logging, monitor calibration/drift around the `0.40` churn threshold, and expand policy coverage with multi-turn agent verification before production rollout.
+
