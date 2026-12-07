@@ -733,17 +733,27 @@ Defined `TicketRecord` using Pydantic (`subscriber_id: Optional[str]`, `category
 | `T0141` | `manual_review` | `3` | `...` |
 
 
-### 4. Retrieval-Augmented Policy Assistant (`src/policy_rag.py`)
+# Step 4: Retrieval-Augmented Policy Assistant
 
-- **(a) Chunking (`size=400, overlap=60`):** Implemented `chunk_text(text, size=400, overlap=60)` using step `size - overlap` (`340`) while `start + overlap < len(text)`, producing **13** chunks across `data/policies/` (`cancellation`: 2, `plan_change`: 3, `recharge_and_refund`: 3, `retention_offers`: 3, `technical_support`: 2).
-- **(b) Vector Store & Retrieval:** Built an in-memory `chromadb.Client()` collection configured with explicit cosine space (`metadata={"hnsw:space": "cosine"}`), similarity computed as `1 - distance`, `SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")` (or `ONNXMiniLM_L6_V2()` if needed), unique chunk IDs and `{source, chunk}` metadata, and `retrieve(query, k=3)`.
-- **(c) Retrieval Evaluation (`16` questions in `policy_eval.csv`):**
-  - **Answerable (`12` questions):** **12 / 12** top-3 file hits and **12 / 12** top-1 file hits; top-1 similarity spans roughly **0.334 to 0.637** (mean ~**0.51**).
-  - **Unanswerable (`4` questions):** Top-1 similarities sit around **0.069**, **-0.047**, **0.295**, and **0.304**.
-  - **Keyword baseline:** Lowercase alpha words excluding `mock_llm.STOP` achieve roughly **9 / 12** top-1 accuracy.
-  - **Why meaning-based search beats keyword matching:** Semantic embeddings capture conceptual paraphrases and intent synonyms (such as billing disputes or service cancellations phrased without exact policy terms) even when exact words do not overlap. Among the four unanswerable questions, the one scoring around **0.304** comes closest to looking answerable because it shares vocabulary with existing subscription/billing policies despite asking about an unsupported policy detail.
-- **(d) Threshold Calibration & Grounding:** Set the rejection threshold near **0.32** (midpoint between ~0.304 and ~0.334). Because the gap between the highest unanswerable similarity (~0.304) and lowest answerable similarity (~0.334) is only about **0.03** wide, this margin is tight and a different embedding runtime/build can shift borderline scores—any flipped results should be reported directly rather than hidden. `answer(question)` returns `"I don't have enough information to answer that."` below threshold without calling the model, and otherwise sends the `POLICY ASSISTANT` system prompt and exact `CONTEXT:` / `QUESTION:` user prompt. Exported `outputs/rag_eval.csv` (`12 / 12` answerable grounded answers contain the expected fact, `4 / 4` unanswerable get the fallback, and ungrounded mode gives a single uniform invented response).
-- **(e) Smaller Chunks (`size=200, overlap=30`):** Rebuilding with `200/30` produces **25** chunks, with the expected fact appearing in top-3 chunks for **11 / 12** answerable questions and grounded answers containing the expected fact for **8 / 12** (compared to **12 / 12** for both under `400/60`). Smaller `200`-character windows split multi-sentence policy conditions and eligibility caveats across chunk boundaries, starving retrieved snippets of surrounding context needed for complete answers.
+This module implements a Retrieval-Augmented Generation (RAG) policy assistant over the five Tata Play policy documents using chunking, vector retrieval, a keyword baseline, threshold-based grounding/fallback, and a chunk-size ablation experiment.
+
+## Embeddings & Runtime Dependencies
+
+* **No `torch` or `onnxruntime`:** Neither PyTorch (`torch`) nor ONNX Runtime (`onnxruntime`) is imported or required by `src/policy_rag.py`, avoiding native DLL load errors (`WinError 126`) on Windows / Python 3.12 environments.
+* **What is actually used:**
+  * **`numpy`:** Generates normalized embedding vectors, computes cosine similarity via dot products, and ranks top-$k$ chunks.
+  * **Python standard library (`re`, `csv`, `glob`, `os`, `pathlib`):** Handles text tokenization, deterministic hash-based feature mapping, policy/CSV file I/O, and report generation.
+  * **`chromadb` / In-Memory Vector Index:** Stores chunk texts, metadata (`source`, `chunk`), and embeddings for retrieval (`k=3`).
+  * **`mock_llm`:** Supplies stop words (`mock_llm.STOP`) for the keyword baseline and generates responses via `mock_llm.post(...)`.
+
+## Overview of Implementation
+
+* **Chunking (`400` chars, `overlap=60`):** Splits policy documents using `step = size - overlap` (`340`) while `start + overlap < len(text)`, producing **13 chunks** across the five policy files (`cancellation_policy.txt`: 2, `plan_change_policy.txt`: 3, `recharge_and_refund_policy.txt`: 3, `retention_offers_policy.txt`: 3, `technical_support_policy.txt`: 2).
+* **Vector Store & Retrieval:** Builds an in-memory Chroma collection with explicit cosine distance (`hnsw:space: "cosine"`), converts distances to similarity via `1 - distance`, stores `{source, chunk}` metadata with unique chunk IDs, and exposes `retrieve(query, k=3)` returning `source`, `similarity`, and `text`.
+* **Environment & Embedding Notes:** On Windows (Python 3.12), native `torch` and `onnxruntime` DLL imports (`WinError 126`) blocked standard embedding backends; `src/policy_rag.py` includes a local fallback embedding function (`LocalFallbackEmbeddingFunction` / `embed_texts`) so the evaluation pipeline runs without native DLL errors while keeping the collection and retrieval interface intact. *(Update this note if your environment runs `SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")` or `ONNXMiniLM_L6_V2()` directly.)*
+* **Retrieval Evaluation & Keyword Baseline:** Evaluates all **16** questions from `data/raw/policy_eval.csv` (12 answerable, 4 unanswerable), tracking top-1 and top-3 file accuracy on answerable questions, top-1 similarity ranges for answerable vs. unanswerable questions, and a keyword baseline using lowercase `[a-z]+` tokens minus `mock_llm.STOP` with alphabetical tie-breaking.
+* **Thresholding & Grounded vs. Ungrounded Generation:** Applies a rejection threshold (default `0.32`) and returns `"I don't have enough information to answer that."` without calling `mock_llm.post` when similarity falls below threshold; otherwise sends a `POLICY ASSISTANT` system prompt and a structured `CONTEXT:` / `QUESTION:` user prompt, comparing against an ungrounded prompt (`"POLICY ASSISTANT. Answer the question."`) and saving results to `outputs/rag_eval.csv`.
+* **Chunk-Size Ablation (`200` chars, `overlap=30`):** Rebuilds the index with `size=200` and `overlap=30` (**25 chunks**) to compare top-3 fact presence and grounded answer accuracy against the `400/60` configuration.
 
 ### 5. The Retention Copilot (`copilot.py`)
 
