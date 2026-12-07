@@ -3,6 +3,51 @@
 Tata Play Subscriber Retention &amp; Support Copilot is AI-powered copilot for Tata Play that assists customer support, resolves subscriber queries, predicts churn risks, and recommends retention actions.
 ------------------------------------------------------------------------------------------------------
 # Tata Play Subscriber Retention & Support Copilot
+
+## Overview
+
+The **Tata Play Subscriber Retention & Support Copilot** is an end-to-end analytics, machine learning, and Retrieval-Augmented Generation (RAG) system designed to address subscriber churn, revenue-at-risk prioritization, and policy-grounded support resolution as of `2026-03-31`.
+
+The project integrates four connected components:
+
+* **Part A — SQL Data Hygiene & Cohort Analytics (`sql/queries.sql`):** Audits `data/tataplay.db`, computes 6-month recharge behavior (`n_success_6m`, `n_failed_6m`, `recency_days`), and summarizes churn and revenue patterns across subscriber cohorts.
+* **Part B — Feature Engineering, Churn Modeling & Prioritization (`src/features.py`, `outputs/`):** Builds leak-free subscriber features (`build_subscriber_features`), trains and saves the churn classifier (`outputs/churn_model.joblib`), produces subscriber segments (`outputs/segments.csv`), and ranks subscribers by expected revenue at risk (`outputs/retention_priority.csv`).
+* **Part C — Policy RAG Assistant & Evaluation (`src/policy_rag.py`, `outputs/rag_eval.csv`):** Chunks the five Tata Play policy documents (`400` chars, `60` overlap), indexes them in an in-memory ChromaDB collection with cosine distance (`hnsw:space: "cosine"`, similarity `1 - distance`), compares vector retrieval against a keyword baseline, enforces a `0.32` abstention threshold, and runs a `200/30` chunk-size ablation.
+* **Part D — End-to-End Retention Copilot (`src/llm_client.py`, `src/copilot.py`):** Combines live SQL feature lookups, `churn_model.joblib` probability verification, deterministic retention offer rules (`derive_risk_band`, `policy_rule_action`), top-$k$ policy retrieval (`retrieve(query, k=3)`), and Pydantic schema validation (`RetentionBrief`) to generate grounded retention briefs.
+
+## Reproduce
+
+Part A:
+1- use the provided generate_data.py and did the setup
+2- src/audit_reports_parta.py
+3- src/clean_subscribers.py
+4- src/clean_recharge.py
+5- src/store_and_query.py
+
+Part B:
+1- updated README file
+2- src/leakage.py
+3- src/preprocess.py
+4- src/baseline_models_and_overfitting.py
+5- src/tune_models_crossvalidation.py
+6- src/threshold_and_test_eval.py
+7- src/explain_persist_score.py
+
+Part C:
+1- src/clustering.py
+2- src/profile_and_assign.py
+3- src/spend_regularization.py
+4- src/revenue_at_risk.py
+
+Part D:
+1- src/llm_client.py and src/verify_llm_client.py
+2- src/ticket_classifier.py
+3- src/ticket_extractor.py
+4-  src/policy_rag.py
+5- src/copilot.py
+ 
+ 
+
 ------------------------------------------------------------------------------------------------------
 ------------------------------------------------------------------------------------------------------
 ## Part A - Data Foundation
