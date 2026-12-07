@@ -8,13 +8,6 @@ Tata Play Subscriber Retention &amp; Support Copilot is AI-powered copilot for T
 
 The **Tata Play Subscriber Retention & Support Copilot** is an end-to-end analytics, machine learning, and Retrieval-Augmented Generation (RAG) system designed to address subscriber churn, revenue-at-risk prioritization, and policy-grounded support resolution as of `2026-03-31`.
 
-The project integrates four connected components:
-
-* **Part A — SQL Data Hygiene & Cohort Analytics (`sql/queries.sql`):** Audits `data/tataplay.db`, computes 6-month recharge behavior (`n_success_6m`, `n_failed_6m`, `recency_days`), and summarizes churn and revenue patterns across subscriber cohorts.
-* **Part B — Feature Engineering, Churn Modeling & Prioritization (`src/features.py`, `outputs/`):** Builds leak-free subscriber features (`build_subscriber_features`), trains and saves the churn classifier (`outputs/churn_model.joblib`), produces subscriber segments (`outputs/segments.csv`), and ranks subscribers by expected revenue at risk (`outputs/retention_priority.csv`).
-* **Part C — Policy RAG Assistant & Evaluation (`src/policy_rag.py`, `outputs/rag_eval.csv`):** Chunks the five Tata Play policy documents (`400` chars, `60` overlap), indexes them in an in-memory ChromaDB collection with cosine distance (`hnsw:space: "cosine"`, similarity `1 - distance`), compares vector retrieval against a keyword baseline, enforces a `0.32` abstention threshold, and runs a `200/30` chunk-size ablation.
-* **Part D — End-to-End Retention Copilot (`src/llm_client.py`, `src/copilot.py`):** Combines live SQL feature lookups, `churn_model.joblib` probability verification, deterministic retention offer rules (`derive_risk_band`, `policy_rule_action`), top-$k$ policy retrieval (`retrieve(query, k=3)`), and Pydantic schema validation (`RetentionBrief`) to generate grounded retention briefs.
-
 ## Reproduce
 
 Part A:
