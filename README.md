@@ -739,12 +739,15 @@ This module implements a Retrieval-Augmented Generation (RAG) policy assistant o
 
 ## Embeddings & Runtime Dependencies
 
-* **No `torch` or `onnxruntime`:** Neither PyTorch (`torch`) nor ONNX Runtime (`onnxruntime`) is imported or required by `src/policy_rag.py`, avoiding native DLL load errors (`WinError 126`) on Windows / Python 3.12 environments.
-* **What is actually used:**
-  * **`numpy`:** Generates normalized embedding vectors, computes cosine similarity via dot products, and ranks top-$k$ chunks.
-  * **Python standard library (`re`, `csv`, `glob`, `os`, `pathlib`):** Handles text tokenization, deterministic hash-based feature mapping, policy/CSV file I/O, and report generation.
-  * **`chromadb` / In-Memory Vector Index:** Stores chunk texts, metadata (`source`, `chunk`), and embeddings for retrieval (`k=3`).
-  * **`mock_llm`:** Supplies stop words (`mock_llm.STOP`) for the keyword baseline and generates responses via `mock_llm.post(...)`.
+- **Embedding Function Used (`LocalFallbackEmbeddingFunction` / `embed_texts`):** Rather than `embedding_functions.SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")` or Chroma's `embedding_functions.ONNXMiniLM_L6_V2()`, this implementation uses a local `numpy`-backed fallback embedding function (`LocalFallbackEmbeddingFunction` / `embed_texts`) so the pipeline runs cleanly without requiring PyTorch or ONNX Runtime.
+- **No `torch` or `onnxruntime`:** Neither PyTorch (`torch`) nor ONNX Runtime (`onnxruntime`) is imported or required by `src/policy_rag.py`, avoiding native DLL load errors (`WinError 126`) on Windows / Python 3.12 environments.
+- **What is actually used:**
+  - **`numpy`:** Generates normalized embedding vectors, computes cosine similarity via dot products, and ranks top-$k$ chunks.
+  - **Python standard library (`re`, `csv`, `glob`, `os`, `pathlib`):** Handles text tokenization, deterministic hash-based feature mapping, policy/CSV file I/O, and report generation.
+  - **`chromadb` / In-Memory Vector Index:** Stores chunk texts, unique chunk IDs, metadata (`source`, `chunk`), and embeddings for retrieval (`k=3`).
+  - **`mock_llm`:** Supplies stop words (`mock_llm.STOP`) for the keyword baseline and generates responses via `mock_llm.post(...)`.
+  - **Custom & Helper Functions (`sendtech`):** Includes helper and integration routines (including `sendtech`) alongside the core indexing, retrieval, and evaluation functions.
+
 
 ## Overview of Implementation
 
